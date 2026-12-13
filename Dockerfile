@@ -5,7 +5,9 @@ ENV UV_PROJECT_ENVIRONMENT=/opt/venv PATH="/opt/venv/bin:$PATH" \
 WORKDIR /app
 COPY --from=mwader/static-ffmpeg:7.1.1 /ffmpeg /ffprobe /usr/local/bin/
 COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-install-project --no-cache
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-install-project --link-mode=copy && \
+    python -c "import scipy.version, phoenix, gradio, fastapi"
 COPY README.md ./
 COPY multimodal_moderation/ multimodal_moderation/
 RUN uv sync --frozen --no-cache
