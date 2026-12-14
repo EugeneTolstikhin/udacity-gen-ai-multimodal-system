@@ -17,6 +17,7 @@ KEY COMPONENTS:
 - create_chat_interface(): Builds the Gradio UI
 """
 
+import asyncio
 import os
 import requests
 import gradio as gr
@@ -85,7 +86,7 @@ def _call_text_moderation(text: str, span: trace.Span) -> Tuple[dict[str, Any], 
 
     # BACKEND CALL: HTTP POST to FastAPI moderation service
     response = requests.post(
-        config["endpoint"], headers={"Authorization": f"Bearer {USER_API_KEY}"}, json={"text": text}
+        config["endpoint"], headers={"Authorization": f"Bearer {USER_API_KEY}"}, json={"text": text}, timeout=90
     )
 
     if not response.ok:
@@ -131,7 +132,7 @@ def _call_media_moderation(media: str, span: trace.Span) -> Tuple[dict[str, Any]
     # BACKEND CALL: HTTP POST with file upload to FastAPI moderation service
     with open(media, "rb") as f:
         response = requests.post(
-            config["endpoint"], headers={"Authorization": f"Bearer {USER_API_KEY}"}, files={"file": f}
+            config["endpoint"], headers={"Authorization": f"Bearer {USER_API_KEY}"}, files={"file": f}, timeout=90
         )
 
     # Add media metadata to tracing span for Phoenix visualization
@@ -166,9 +167,7 @@ def check_content_safety(*, text: str | None = None, media: str | None = None) -
         Tuple of (is_safe, feedback_message, mime_type)
     """
     # Create a tracing span for this moderation check
-    # TODO: use the tracer to create a span named "moderate_text"
-    # HINT: use tracer.start_as_current_span with the name of the span as argument
-    with ... as span:
+    with tracer.start_as_current_span("moderate_text") as span:
 
         # Route to the appropriate moderation function
         if text is not None:
@@ -208,12 +207,9 @@ class ChatSessionWithTracing:
     def __init__(self):
         self.session_id = str(uuid.uuid4())
         # Create a root span for the entire conversation
-        # TODO: use the tracer to create a span named "conversation" and set an attribute "session.id" with the session_id
-        # HINT: use tracer.start_span with the name of the span as argument, and set
-        #       an attribute "session.id" with the session_id by using attributes={"session.id": self.session_id}
-        # NOTE: this is start_span, NOT start_as_current_span because we want to keep this span open across multiple chat turns
-        #      and only close it when the conversation ends.
-        self.conversation_span = ... # Replace with your span
+        # Use start_span so the conversation stays open across chat turns.
+        # end_conversation closes it when the trainee ends the session.
+        self.conversation_span = tracer.start_span("conversation", attributes={"session.id": self.session_id})
 
     async def chat_with_gemini(self, message: dict, history: List, past_messages: List) -> Tuple[str, List, str]:
         """
@@ -234,99 +230,57 @@ class ChatSessionWithTracing:
         Returns:
             Tuple of (response_text, updated_messages, feedback_text)
         """
-        # Create a tracing span for this chat turn
-
-        # TODO: use the tracer to create a span named "chat_turn"
-        # HINT: use tracer.start_as_current_span with the name of the span as argument, and
-        #       set the context to the conversation_span using:
-        #           context=trace.set_span_in_context(self.conversation_span)
-        #       so that this span is a child of the conversation span. Feel free to add
-        #       attributes to the span as needed.
-        with ... as span:
-            
-            logger.info(f"New turn - Text: '{message.get('text', '')[:50]}...', Files: {len(message.get('files', []))}")
-
-            # Build prompt for the AI customer (includes text and media)
-            prompt_parts: List[str | BinaryContent] = [
-                "This is the next message from the support agent:",
-            ]
-
-            # Initialize safety message to empty string, will be set if content is flagged
-            safety_message = ""
-
-            # Process each part of the message
-            for key, value in message.items():
-
-                # MODERATION STEP 1: Check text content
-                if key == "text" and value:
-
-                    # Call moderation backend (FastAPI service)
-                    is_safe, safety_message, mime_type = check_content_safety(text=value)
-
-                    if not is_safe:
-                        # Content flagged - block and return error
-                        feedback = f"⚠️ Content flagged: {safety_message}"
-                        response = "[This content was flagged by moderation and not sent to the AI. Please try again.]"
-
-                        # TODO: set an attribute "feedback" in the tracing span with the feedback message
-                        # HINT: use span.set_attribute with "feedback" as the key and feedback as the value
-                        ...
-
-                        return response, past_messages, feedback
-
-                    # Content safe - add to prompt
-                    prompt_parts.append(value)
-
-                # MODERATION STEP 2: Check media files
-                elif key == "files" and value:
-
-                    for file_path in value:
-
-                        try:
-
-                            # Call moderation backend (FastAPI service)
-                            is_safe, safety_message, mime_type = check_content_safety(media=file_path)
-
-                            if not is_safe:
-                                # Content flagged - block and return error
-                                feedback = f"⚠️ Content flagged: {safety_message}"
-                                response = (
-                                    "[This content was flagged by moderation and not sent to the AI. Please try again.]"
-                                )
-
-                                return response, past_messages, feedback
-
-                            # Content safe - read file and add to prompt
-                            with open(file_path, "rb") as f:
-                                file_bytes = f.read()
-                            
-                            # TODO: create a BinaryContent object with data=file_bytes and media_type=mime_type
-                            # and append it to prompt_parts so it's included in the prompt to the AI
-                            ...
-
-                        except ValueError as e:
-                            raise gr.Error(str(e))
-
-            if not prompt_parts:
+        # Make each chat turn a child of the same conversation span in Phoenix.
+        with tracer.start_as_current_span(
+            "chat_turn", context=trace.set_span_in_context(self.conversation_span),
+            attributes={"session.id": self.session_id},
+        ) as span:
+            text = (message.get("text") or "").strip()
+            files = message.get("files") or []
+            if not text and not files:
                 raise gr.Error("Please provide a message or at least one file.")
 
-            # All content passed moderation - send to AI customer
+            # Build the AI customer prompt from the approved text and media.
+            prompt_parts: List[str | BinaryContent] = ["This is the next message from the support agent:"]
+            reviews = []
+            blocked = False
+            # Check the text first, then each uploaded file. Continue after a flag so the
+            # trainee gets feedback on every part of the message.
+            items = ([{"text": text}] if text else []) + [{"media": path} for path in files]
+            for item in items:
+                try:
+                    # Run the blocking FastAPI request off the Gradio event loop.
+                    safe, rationale, mime = await asyncio.to_thread(check_content_safety, **item)
+                except (ValueError, RuntimeError, requests.RequestException, OSError, KeyError) as exc:
+                    raise gr.Error("Moderation failed. Nothing was sent. Check the file or retry.") from exc
+                reviews.append(f"{mime}: {rationale}")
+                blocked |= not safe
+                if safe:
+                    if "text" in item:
+                        prompt_parts.append(text)
+                    else:
+                        # Read the approved file and preserve its detected MIME type for Gemini.
+                        prompt_parts.append(BinaryContent(data=Path(item["media"]).read_bytes(), media_type=mime))
+
+            feedback = "\n\n".join(reviews)
+            with tracer.start_as_current_span("feedback") as review:
+                review.set_attributes({"session.id": self.session_id, "feedback": feedback, "blocked": blocked})
+                span.set_attribute("feedback", feedback)
+            # A single flag blocks the entire turn. Keep the previous customer history intact.
+            if blocked:
+                return "⚠️ Content flagged. Nothing was sent to the customer.", past_messages, feedback
+
             try:
                 with tracer.start_as_current_span("llm_customer"):
-
-                    # GEMINI CALL: Send prompt to AI agent that plays the customer role
-                    # TODO: use await customer_agent.run to get the result
-                    # HINT: pass the prompt_parts as the first argument, and do not forget to
-                    #       pass the past_messages as the message_history otherwise the agent
-                    #       will lose context of the conversation across turns.
-                    # NOTE: this is await customer_agent.run since this is an async function.
+                    # All content passed moderation. Send the prompt to the simulated customer
+                    # and pass the previous messages so the reply stays in context.
                     result = await customer_agent.run(
                         prompt_parts,
                         message_history=past_messages,
                     )
 
                 logger.info(f"Response generated ({len(result.all_messages())} messages in history)")
-                return result.output, result.all_messages(), safety_message
+                return result.output, result.all_messages(), feedback
 
             except Exception as e:
                 logger.error(f"Error in chat_with_gemini: {str(e)}")
@@ -361,11 +315,14 @@ def create_chat_interface() -> gr.Blocks:
     - feedback_display: Shows moderation results from the backend
     """
     # Create a chat session that tracks conversation across multiple turns
-    chat_session = ChatSessionWithTracing()
+    async def respond(message, history, past_messages, session):
+        return await session.chat_with_gemini(message, history, past_messages)
 
     with gr.Blocks(title="ACME Customer Service Training Agent", fill_height=True) as demo:
         # State to hold Pydantic AI's message history (preserves context across turns)
         past_messages_state = gr.State([])
+        # Create a separate conversation trace for each browser session.
+        chat_session = gr.State(value=lambda: ChatSessionWithTracing())
 
         # Create feedback_display first (with render=False) so we can reference it
         # in ChatInterface's additional_outputs below, then render it in the sidebar later
@@ -385,15 +342,14 @@ def create_chat_interface() -> gr.Blocks:
         with gr.Row():
             # Left column: Chat interface (75% width)
             with gr.Column(scale=3):
-                # TODO: fill the missing arguments to gr.ChatInterface
                 gr.ChatInterface(
-                    fn=..., # This is the function called at each turn, and should be chat_session.chat_with_gemini
+                    fn=respond,
                     type="messages",  # Use newer messages format (supports multimodal)
-                    multimodal=...,  # Enable file uploads by setting this to True
+                    multimodal=True,
                     editable=False,  # Don't allow editing past messages
                     textbox=gr.MultimodalTextbox(
                         file_count="multiple",  # Allow multiple files
-                        file_types=...,  # Set this to a list of allowed file types ("image", "video", "audio")
+                        file_types=["image", "video", "audio"],
                         sources=["upload", "microphone"],  # Allow file upload and recording
                         placeholder="Type a message, upload files, or record audio...",
                     ),
@@ -403,11 +359,10 @@ def create_chat_interface() -> gr.Blocks:
                         placeholder="👋 Start by greeting the customer or introducing yourself. The AI customer will respond with their complaint.",
                         height="75vh",
                     ),
-                    # TODO: in order to use pydantic AI with Gradio, we need to pass the past_messages_state
-                    # as additional_inputs and additional_outputs. Additional outputs should also include feedback_display
-                    # so the second value returned by our function is directly passed in to feedback_display.
-                    additional_inputs=...,  # This should be a list containing past_messages_state
-                    additional_outputs=...,  # This should be a list containing past_messages_state and feedback_display
+                    # Gradio passes the stored Pydantic AI history into each turn. The two extra
+                    # outputs update that history and display the moderation rationale.
+                    additional_inputs=[past_messages_state, chat_session],
+                    additional_outputs=[past_messages_state, feedback_display],
                 )
 
             # Right column: Feedback and guidelines (25% width)
@@ -442,7 +397,7 @@ def create_chat_interface() -> gr.Blocks:
                 )
 
         # Wire up the end conversation button
-        end_button.click(fn=chat_session.end_conversation, outputs=end_status).then(
+        end_button.click(fn=ChatSessionWithTracing.end_conversation, inputs=chat_session, outputs=end_status).then(
             lambda: gr.Textbox(visible=True), outputs=end_status
         )
 
